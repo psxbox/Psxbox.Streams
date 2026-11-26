@@ -1,10 +1,15 @@
 ﻿using Psxbox.Utils;
-using System.Buffers;
 using System.Text;
 using System.Threading.Channels;
 
 namespace Psxbox.Streams
 {
+    /// <summary>
+    /// Kelgan ma'lumot bo'laklari <see cref="_channel"/> ga yoziladi, o'qish metodlari ularni
+    /// iste'mol qiladi. Bufer (joriy bo'lak) bo'yicha o'qish sinxron "tez yo'l"da bajariladi —
+    /// <see cref="CancellationTokenSource"/>/timer faqat channel'dan yangi bo'lak kutish kerak
+    /// bo'lganda yaratiladi va bitta operatsiya uchun bitta bo'ladi.
+    /// </summary>
     public abstract class BaseStream(int operationTimeout, bool use7E1 = false) : IStream
     {
         public int OperationTimeout { get => OperationTimeoutMs; set => OperationTimeoutMs = value; }
@@ -39,120 +44,155 @@ namespace Psxbox.Streams
         public virtual byte Read()
             => ReadAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult();
 
-        // ====================== ASINXRON READ ======================
-        public virtual async ValueTask<int> ReadAsync(byte[] data, CancellationToken ct = default)
+        // ====================== ICHKI: BUFERDAN ======================
+
+        /// <summary>Buferdan (joriy bo'lak yoki channel'da tayyor turgan bo'lak) bitta bayt — kutmasdan.</summary>
+        private bool TryReadBufferedByte(out byte value)
         {
-            var response = await ReadFromDataAsync(data.Length, TimeSpan.FromMilliseconds(OperationTimeoutMs), ct)
-                .ConfigureAwait(false);
-
-            if (Use7E1)
+            while (true)
             {
-                // response = response.ConvertTo7Bit();
-                Converters.ConvertTo7Bit(response.AsSpan());
-            }
-
-            Array.Copy(response, 0, data, 0, response.Length);
-            return response.Length;
-        }
-
-        public virtual async ValueTask<byte> ReadAsync(CancellationToken ct = default)
-        {
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            try
-            {
-                cts.CancelAfter(OperationTimeoutMs);
-
-                // Check if we have buffered bytes from a previous chunk.
-                // Snapshot the field once to avoid race with Flush().
+                // Flush() bilan poyga bo'lmasligi uchun maydon bir marta o'qiladi
                 var current = _currentChunk;
                 if (current != null && _currentChunkOffset < current.Length)
                 {
-                    var b = current[_currentChunkOffset++];
+                    value = current[_currentChunkOffset++];
                     if (_currentChunkOffset >= current.Length)
                     {
                         _currentChunk = null;
                         _currentChunkOffset = 0;
                     }
-                    return Use7E1 ? Converters.ConvertTo7Bit(b) : b;
+                    return true;
                 }
 
-                // Read new chunk from channel
-                var chunk = await _channel.Reader.ReadAsync(cts.Token).ConfigureAwait(false);
+                if (!_channel.Reader.TryRead(out var chunk))
+                {
+                    value = 0;
+                    return false;
+                }
 
                 if (chunk.Length == 0)
                     throw new TimeoutException("Empty chunk received");
 
                 _currentChunk = chunk;
                 _currentChunkOffset = 0;
-
-                var firstByte = chunk[_currentChunkOffset++];
-                if (_currentChunkOffset >= chunk.Length)
-                {
-                    _currentChunk = null;
-                    _currentChunkOffset = 0;
-                }
-                return Use7E1 ? Converters.ConvertTo7Bit(firstByte) : firstByte;
-            }
-            catch (OperationCanceledException)
-            {
-                throw new TimeoutException("Timeout while reading a byte from stream.");
             }
         }
 
-        // ====================== ICHKI O'QISH (ValueTask<byte[]>) ======================
-        private async ValueTask<byte[]> ReadFromDataAsync(int length, TimeSpan timeout, CancellationToken ct = default)
+        /// <summary>Buferdan <paramref name="destination"/> ga iloji boricha ko'p bayt — kutmasdan.</summary>
+        private int CopyBuffered(Span<byte> destination)
         {
-            if (length <= 0)
-                return [];
-
-            var buffer = ArrayPool<byte>.Shared.Rent(length);
-            var received = 0;
-
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(timeout);
-
-            try
+            int copied = 0;
+            while (copied < destination.Length)
             {
-                while (received < length)
+                var current = _currentChunk;
+                if (current != null && _currentChunkOffset < current.Length)
                 {
-                    // Snapshot the field once to avoid race with Flush().
-                    var current = _currentChunk;
-                    if (current != null && _currentChunkOffset < current.Length)
+                    var toCopy = Math.Min(current.Length - _currentChunkOffset, destination.Length - copied);
+                    current.AsSpan(_currentChunkOffset, toCopy).CopyTo(destination[copied..]);
+                    copied += toCopy;
+                    _currentChunkOffset += toCopy;
+                    if (_currentChunkOffset >= current.Length)
                     {
-                        var remaining = current.Length - _currentChunkOffset;
-                        var needed = length - received;
-                        var toCopy = Math.Min(remaining, needed);
-
-                        Array.Copy(current, _currentChunkOffset, buffer, received, toCopy);
-                        received += toCopy;
-                        _currentChunkOffset += toCopy;
-
-                        if (_currentChunkOffset >= current.Length)
-                        {
-                            _currentChunk = null;
-                            _currentChunkOffset = 0;
-                        }
-
-                        continue;
+                        _currentChunk = null;
+                        _currentChunkOffset = 0;
                     }
-
-                    // Read next chunk from channel
-                    var chunk = await _channel.Reader.ReadAsync(cts.Token).ConfigureAwait(false);
-                    _currentChunk = chunk;
-                    _currentChunkOffset = 0;
+                    continue;
                 }
 
-                return buffer.AsSpan(0, received).ToArray();
+                if (!_channel.Reader.TryRead(out var chunk))
+                    break;
+
+                _currentChunk = chunk;
+                _currentChunkOffset = 0;
             }
-            catch (OperationCanceledException)
+            return copied;
+        }
+
+        /// <summary>
+        /// Channel'dan keyingi bo'lakni kutadi va joriy bo'lak qiladi. <paramref name="token"/> —
+        /// chaqiruvchining timeout bilan birlashtirilgan tokeni.
+        /// </summary>
+        private async ValueTask WaitNextChunkAsync(CancellationToken token, bool throwOnEmpty = true)
+        {
+            var chunk = await _channel.Reader.ReadAsync(token).ConfigureAwait(false);
+            // Bayt bo'yicha o'qishda bo'sh bo'lak avvalgidek "javob yo'q" deb hisoblanadi;
+            // blokli o'qishda esa e'tiborsiz qoldiriladi (avvalgi ReadFromDataAsync xulqi).
+            if (chunk.Length == 0 && throwOnEmpty)
+                throw new TimeoutException("Empty chunk received");
+            _currentChunk = chunk;
+            _currentChunkOffset = 0;
+        }
+
+        /// <summary>Timeout tokeni bekor bo'lgan bo'lsa TimeoutException; tashqi bekor qilish esa OCE bo'lib qoladi.</summary>
+        private static bool IsTimeout(CancellationTokenSource timeoutCts, CancellationToken external)
+            => timeoutCts.IsCancellationRequested && !external.IsCancellationRequested;
+
+        private byte Convert7E1(byte b) => Use7E1 ? Converters.ConvertTo7Bit(b) : b;
+
+        // ====================== ASINXRON READ ======================
+        public virtual ValueTask<int> ReadAsync(byte[] data, CancellationToken ct = default)
+        {
+            ArgumentNullException.ThrowIfNull(data);
+            if (data.Length == 0)
+                return ValueTask.FromResult(0);
+
+            // Tez yo'l: kerakli baytlarning hammasi buferda
+            int copied = CopyBuffered(data);
+            if (copied == data.Length)
+            {
+                if (Use7E1) Converters.ConvertTo7Bit(data.AsSpan());
+                return ValueTask.FromResult(copied);
+            }
+
+            return ReadRemainingAsync(data, copied, ct);
+        }
+
+        private async ValueTask<int> ReadRemainingAsync(byte[] data, int received, CancellationToken ct)
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(OperationTimeoutMs);
+            try
+            {
+                while (received < data.Length)
+                {
+                    await WaitNextChunkAsync(cts.Token, throwOnEmpty: false).ConfigureAwait(false);
+                    received += CopyBuffered(data.AsSpan(received));
+                }
+            }
+            catch (OperationCanceledException) when (IsTimeout(cts, ct))
             {
                 _currentChunk = null;
                 _currentChunkOffset = 0;
-                throw new TimeoutException($"Timeout: {received}/{length} bayt o'qildi.");
+                throw new TimeoutException($"Timeout: {received}/{data.Length} bayt o'qildi.");
             }
-            finally
+
+            if (Use7E1) Converters.ConvertTo7Bit(data.AsSpan());
+            return received;
+        }
+
+        public virtual ValueTask<byte> ReadAsync(CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (TryReadBufferedByte(out var b))
+                return ValueTask.FromResult(Convert7E1(b));
+
+            return ReadByteSlowAsync(ct);
+        }
+
+        private async ValueTask<byte> ReadByteSlowAsync(CancellationToken ct)
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(OperationTimeoutMs);
+            try
             {
-                ArrayPool<byte>.Shared.Return(buffer);
+                byte b;
+                while (!TryReadBufferedByte(out b))
+                    await WaitNextChunkAsync(cts.Token).ConfigureAwait(false);
+                return Convert7E1(b);
+            }
+            catch (OperationCanceledException) when (IsTimeout(cts, ct))
+            {
+                throw new TimeoutException("Timeout while reading a byte from stream.");
             }
         }
 
@@ -171,45 +211,46 @@ namespace Psxbox.Streams
 
         public virtual byte[] ReadUntil(byte[] searchBytes) => ReadUntilAsync(searchBytes).GetAwaiter().GetResult();
 
+        /// <summary>
+        /// <paramref name="searchBytes"/> ketma-ketligi uchraguncha o'qiydi (u ham natijaga kiradi).
+        /// Butun operatsiya uchun bitta timeout (<see cref="OperationTimeout"/>) — avvalgidek.
+        /// </summary>
         public virtual async Task<byte[]> ReadUntilAsync(byte[] searchBytes, CancellationToken ct = default)
         {
             ArgumentNullException.ThrowIfNull(searchBytes);
             if (searchBytes.Length == 0)
                 throw new ArgumentException("searchBytes cannot be empty", nameof(searchBytes));
 
-            const int InitialBufferSize = 256;
-            var buffer = ArrayPool<byte>.Shared.Rent(InitialBufferSize);
-            var position = 0;
+            var buffer = new ArrayBufferWriterLite(256);
             var matchIndex = 0;
-
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromMilliseconds(OperationTimeoutMs));
+            CancellationTokenSource? cts = null;
 
             try
             {
                 while (true)
                 {
-                    var b = await ReadAsync(cts.Token).ConfigureAwait(false);
-
-                    // Buffer hajmini kengaytirish kerak bo'lsa
-                    if (position >= buffer.Length)
+                    byte b;
+                    if (!TryReadBufferedByte(out b))
                     {
-                        var newBuffer = ArrayPool<byte>.Shared.Rent(buffer.Length * 2);
-                        Array.Copy(buffer, 0, newBuffer, 0, buffer.Length);
-                        ArrayPool<byte>.Shared.Return(buffer);
-                        buffer = newBuffer;
+                        if (cts is null)
+                        {
+                            cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            cts.CancelAfter(OperationTimeoutMs);
+                        }
+                        do
+                        {
+                            await WaitNextChunkAsync(cts.Token).ConfigureAwait(false);
+                        } while (!TryReadBufferedByte(out b));
                     }
 
-                    buffer[position++] = b;
+                    b = Convert7E1(b);
+                    buffer.Add(b);
 
-                    // Pattern matching
                     if (b == searchBytes[matchIndex])
                     {
                         matchIndex++;
                         if (matchIndex == searchBytes.Length)
-                        {
-                            return buffer.AsSpan(0, position).ToArray();
-                        }
+                            return buffer.ToArray();
                     }
                     else
                     {
@@ -217,10 +258,30 @@ namespace Psxbox.Streams
                     }
                 }
             }
+            catch (OperationCanceledException) when (cts is not null && IsTimeout(cts, ct))
+            {
+                throw new TimeoutException("Timeout while reading a byte from stream.");
+            }
             finally
             {
-                ArrayPool<byte>.Shared.Return(buffer);
+                cts?.Dispose();
             }
+        }
+
+        /// <summary>O'sib boruvchi bayt buferi (ReadUntil uchun) — har bayt uchun allocation yo'q.</summary>
+        private struct ArrayBufferWriterLite(int capacity)
+        {
+            private byte[] _buffer = new byte[capacity];
+            private int _count;
+
+            public void Add(byte b)
+            {
+                if (_count == _buffer.Length)
+                    Array.Resize(ref _buffer, _buffer.Length * 2);
+                _buffer[_count++] = b;
+            }
+
+            public readonly byte[] ToArray() => _buffer.AsSpan(0, _count).ToArray();
         }
 
         // ====================== YOZISH ======================
@@ -230,6 +291,11 @@ namespace Psxbox.Streams
         // ====================== ULANISH ======================
         public abstract void Connect();
         public abstract Task ConnectAsync();
+
+        /// <summary>Bekor qilinadigan ulanish. Standart implementatsiya <see cref="ConnectAsync()"/> ni kutadi.</summary>
+        public virtual Task ConnectAsync(CancellationToken cancellationToken)
+            => ConnectAsync().WaitAsync(cancellationToken);
+
         public abstract void Close();
         public abstract Task CloseAsync();
 

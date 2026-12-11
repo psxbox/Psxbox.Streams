@@ -37,7 +37,7 @@ namespace Psxbox.Streams
 
         public override Task ConnectAsync() => ConnectAsync(CancellationToken.None);
 
-        public async Task ConnectAsync(CancellationToken cancellationToken)
+        public override async Task ConnectAsync(CancellationToken cancellationToken)
         {
             if (IsConnected) return;
 

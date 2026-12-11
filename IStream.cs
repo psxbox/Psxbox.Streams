@@ -9,6 +9,9 @@ namespace Psxbox.Streams
         bool IsConnected { get; }
         void Connect();
         Task ConnectAsync();
+
+        /// <summary>Bekor qilinadigan ulanish (standart: <see cref="ConnectAsync()"/> ni token bilan kutish).</summary>
+        Task ConnectAsync(CancellationToken cancellationToken) => ConnectAsync().WaitAsync(cancellationToken);
         
         void Close();
         Task CloseAsync();

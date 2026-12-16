@@ -25,7 +25,13 @@ namespace Psxbox.Streams
 
         public override string Name => "TCP Stream";
 
-        public override bool IsConnected => _client?.Connected == true && _network is not null;
+        private volatile bool _remoteClosed;
+
+        /// <summary>
+        /// Masofaviy tomon ulanishni yopgan bo'lsa false: <see cref="Socket.Connected"/> bunday holatda
+        /// keyingi yozish xato bermaguncha true bo'lib qoladi.
+        /// </summary>
+        public override bool IsConnected => _client?.Connected == true && _network is not null && !_remoteClosed;
 
         public TcpStream(string host, int port, int timeOut, bool use7E1 = false) : base(timeOut, use7E1)
         {
@@ -65,6 +71,8 @@ namespace Psxbox.Streams
                     throw;
                 }
 
+                _remoteClosed = false;
+                ClearConnectionLost(); // eski ulanishdan qolgan ma'lumot va uzilish belgisi
                 _client = client;
                 _network = client.GetStream();
                 _receiveCts = new CancellationTokenSource();
@@ -84,13 +92,29 @@ namespace Psxbox.Streams
                 while (!cancellationToken.IsCancellationRequested)
                 {
                     var read = await network.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
-                    if (read == 0) break; // masofaviy tomon ulanishni yopdi
+                    if (read == 0)
+                    {
+                        // Masofaviy tomon ulanishni yopdi: kutayotgan o'qish timeout'ni kutmasin
+                        OnRemoteClosed(new IOException($"Ulanish masofaviy tomondan yopildi ({_host}:{_port})."));
+                        return;
+                    }
                     _channel.Writer.TryWrite(buffer.AsSpan(0, read).ToArray());
                 }
             }
             catch (OperationCanceledException) { }
-            catch (IOException) { }
-            catch (ObjectDisposedException) { }
+            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException
+                                       && !cancellationToken.IsCancellationRequested)
+            {
+                // O'zimiz yopmaganmiz (token bekor qilinmagan): ulanish uzildi (masalan, reset)
+                OnRemoteClosed(ex as IOException ?? new IOException($"Ulanish uzildi ({_host}:{_port}): {ex.Message}", ex));
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException) { }
+        }
+
+        private void OnRemoteClosed(IOException error)
+        {
+            _remoteClosed = true;
+            SignalConnectionLost(error);
         }
 
         public override void Write(byte[] data) => WriteAsync(data).GetAwaiter().GetResult();
@@ -98,8 +122,11 @@ namespace Psxbox.Streams
         public override async Task WriteAsync(byte[] data)
         {
             await ConnectAsync().ConfigureAwait(false);
-            if (Use7E1) Converters.ConvertTo7Bit(data.AsSpan());
-            await _network!.WriteAsync(data).ConfigureAwait(false);
+            // 7E1 nusxaga qo'llanadi: chaqiruvchining massivi o'zgarmasin (qayta yuborilsa juftlik
+            // biti ikki marta qo'llanib buzilardi)
+            var payload = Use7E1 ? data.ToArray() : data;
+            if (Use7E1) Converters.ConvertTo7Bit(payload.AsSpan());
+            await _network!.WriteAsync(payload).ConfigureAwait(false);
         }
 
         public override void Close()

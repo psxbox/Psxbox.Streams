@@ -22,10 +22,17 @@ namespace Psxbox.Streams
         private byte[]? _currentChunk;
         private int _currentChunkOffset;
 
+        /// <summary>
+        /// Ulanish uzilganini bildiruvchi belgi: channel'ga ma'lumotdan keyin yoziladi, shuning uchun
+        /// uzilishdan oldin kelgan baytlar avval o'qiladi, keyin kutayotgan o'qish darhol xato beradi.
+        /// </summary>
+        private static readonly byte[] ConnectionLostMarker = new byte[1];
+        private volatile Exception? _connectionLost;
+
         public abstract string Name { get; }
         public abstract bool IsConnected { get; }
         public bool Available => _currentChunk != null && _currentChunkOffset < _currentChunk.Length
-            || _channel.Reader.TryPeek(out _);
+            || _channel.Reader.TryPeek(out var next) && !ReferenceEquals(next, ConnectionLostMarker);
 
         public virtual void Flush()
         {
@@ -33,6 +40,29 @@ namespace Psxbox.Streams
             _currentChunk = null;
             _currentChunkOffset = 0;
         }
+
+        /// <summary>
+        /// Ulanish uzildi (masalan, masofaviy tomon yopdi): kutayotgan va keyingi o'qishlar timeout'ni
+        /// kutmasdan <paramref name="error"/> bilan tugaydi. Qayta ulanganda <see cref="ClearConnectionLost"/>.
+        /// </summary>
+        protected void SignalConnectionLost(Exception error)
+        {
+            _connectionLost = error;
+            _channel.Writer.TryWrite(ConnectionLostMarker);
+        }
+
+        /// <summary>Yangi ulanish ochilganda uzilish belgisini va eski ma'lumotni tozalaydi.</summary>
+        protected void ClearConnectionLost()
+        {
+            _connectionLost = null;
+            Flush();
+        }
+
+        private bool IsConnectionLostNext()
+            => _channel.Reader.TryPeek(out var next) && ReferenceEquals(next, ConnectionLostMarker);
+
+        private Exception ConnectionLostError()
+            => _connectionLost ?? new IOException("Ulanish uzildi.");
 
         // ====================== SINXRON READ ======================
         public virtual int Read(byte[] data)
@@ -64,7 +94,9 @@ namespace Psxbox.Streams
                     return true;
                 }
 
-                if (!_channel.Reader.TryRead(out var chunk))
+                // Uzilish belgisi bu yerda iste'mol qilinmaydi: xato asinxron yo'lda (WaitNextChunkAsync)
+                // beriladi, ValueTask qaytaruvchi metod sinxron exception tashlamasin
+                if (IsConnectionLostNext() || !_channel.Reader.TryRead(out var chunk))
                 {
                     value = 0;
                     return false;
@@ -99,7 +131,7 @@ namespace Psxbox.Streams
                     continue;
                 }
 
-                if (!_channel.Reader.TryRead(out var chunk))
+                if (IsConnectionLostNext() || !_channel.Reader.TryRead(out var chunk))
                     break;
 
                 _currentChunk = chunk;
@@ -114,7 +146,13 @@ namespace Psxbox.Streams
         /// </summary>
         private async ValueTask WaitNextChunkAsync(CancellationToken token, bool throwOnEmpty = true)
         {
+            // Belgi avvalroq iste'mol qilingan bo'lsa (bitta o'qish xato bilan tugagan), keyingilari ham kutmaydi
+            if (_connectionLost is not null && !_channel.Reader.TryPeek(out _))
+                throw ConnectionLostError();
+
             var chunk = await _channel.Reader.ReadAsync(token).ConfigureAwait(false);
+            if (ReferenceEquals(chunk, ConnectionLostMarker))
+                throw ConnectionLostError();
             // Bayt bo'yicha o'qishda bo'sh bo'lak avvalgidek "javob yo'q" deb hisoblanadi;
             // blokli o'qishda esa e'tiborsiz qoldiriladi (avvalgi ReadFromDataAsync xulqi).
             if (chunk.Length == 0 && throwOnEmpty)

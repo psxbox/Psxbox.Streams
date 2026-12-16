@@ -122,10 +122,9 @@ namespace Psxbox.Streams
         public override async Task WriteAsync(byte[] data)
         {
             await ConnectAsync().ConfigureAwait(false);
-            // 7E1 nusxaga qo'llanadi: chaqiruvchining massivi o'zgarmasin (qayta yuborilsa juftlik
-            // biti ikki marta qo'llanib buzilardi)
-            var payload = Use7E1 ? data.ToArray() : data;
-            if (Use7E1) Converters.ConvertTo7Bit(payload.AsSpan());
+            // 7E1: juft (even) juftlik biti qo'yiladi — MqttStream bilan bir xil. Nusxaga qo'llanadi:
+            // chaqiruvchining massivi o'zgarmasin (qayta yuborilsa juftlik biti ikki marta qo'llanardi)
+            var payload = Use7E1 ? data.ConvertTo7Bit('E') : data;
             await _network!.WriteAsync(payload).ConfigureAwait(false);
         }
 
